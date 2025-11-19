@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+
+<h3 class="mb-4">Captured Images</h3>
+
+<div class="row g-4">
+    {% for f in files %}
+    <div class="col-md-3 col-sm-6">
+        <div class="card shadow-sm">
+            <img src="/captures/{{ f }}" class="card-img-top">
+            <div class="card-body small text-center">
+                {{ f }}
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+{% endblock %}

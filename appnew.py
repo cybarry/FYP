@@ -1,0 +1,724 @@
+# app.py
+"""
+Access Control Server (Hybrid RFID offline sync + Face recognition)
+- Keeps original working endpoints and UI
+- Adds offline sync endpoint for RFID logs (/api/offline_sync)
+- Adds UID sync endpoint (/api/sync_uids) to serve allowed UIDs to devices
+- Provides advanced logs filtering on /logs
+- Camera streaming and snapshot proxy included
+"""
+
+import os
+import io
+import sqlite3
+import hashlib
+import datetime
+from functools import wraps
+from flask import (
+    Flask, request, redirect, url_for, render_template,
+    send_from_directory, jsonify, session, flash, Response, stream_with_context
+)
+from werkzeug.utils import secure_filename
+import numpy as np
+import cv2
+import face_recognition
+import threading
+import time
+import requests
+import json
+
+# ------------------ Config ------------------
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(APP_DIR, "data")
+KNOWN_DIR = os.path.join(DATA_DIR, "known_faces")
+CAPTURES_DIR = os.path.join(DATA_DIR, "captures")
+DB_PATH = os.path.join(DATA_DIR, "encodings.db")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(KNOWN_DIR, exist_ok=True)
+os.makedirs(CAPTURES_DIR, exist_ok=True)
+
+# Environment-configurable items
+API_KEY = os.getenv("FACE_API_KEY", "cybarry")   # must match ESP32 nodes
+ADMIN_USER = os.getenv("ADMIN_USER", "admin")
+ADMIN_PASS = os.getenv("ADMIN_PASS", "admin123")
+ESP32CAM_URL = os.getenv("ESP32CAM_URL", "http://192.168.0.143:81/stream")
+
+# Recognition thresholds and options
+TOLERANCE = float(os.getenv("FR_TOLERANCE", "0.45"))
+SAVE_CAPTURE = True        # save every request frame
+
+# Flask app
+app = Flask(__name__)
+app.secret_key = os.getenv("FLASK_SECRET", "change_me_secret")
+
+# ------------------ Database helpers and initialization ------------------
+def db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = db()
+    c = conn.cursor()
+    # users, encodings, logs, rfid_cards
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )""")
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS encodings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        encoding BLOB NOT NULL,
+        image_path TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )""")
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        name TEXT NOT NULL,
+        method TEXT DEFAULT 'face',     -- 'face' or 'rfid' or 'manual' etc.
+        status TEXT NOT NULL,           -- 'granted' or 'denied'
+        reason TEXT,
+        image_path TEXT,
+        ts TEXT NOT NULL,
+        device_id TEXT,
+        UNIQUE(name, method, ts) ON CONFLICT IGNORE
+    )""")
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS rfid_cards (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid TEXT UNIQUE NOT NULL,
+        user_id INTEGER,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(user_id) REFERENCES users(id)
+    )""")
+    # index for performance
+    c.execute("CREATE INDEX IF NOT EXISTS idx_encodings_user_id ON encodings(user_id)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_rfid_uid ON rfid_cards(uid)")
+    conn.commit()
+    conn.close()
+
+# init DB on startup
+init_db()
+
+# ------------------ Auth decorator for admin UI ------------------
+def login_required(f):
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        if not session.get("logged_in"):
+            return redirect(url_for("login", next=request.path))
+        return f(*args, **kwargs)
+    return wrapper
+
+# ------------------ Load encodings into RAM cache ------------------
+def load_all_encodings():
+    conn = db()
+    c = conn.cursor()
+    c.execute("""
+      SELECT users.id AS user_id, users.name AS user_name, encodings.encoding
+      FROM encodings JOIN users ON encodings.user_id = users.id
+    """)
+    ids, names, encs = [], [], []
+    for row in c.fetchall():
+        ids.append(row["user_id"])
+        names.append(row["user_name"])
+        enc_array = np.frombuffer(row["encoding"], dtype=np.float64).copy()
+        encs.append(enc_array)
+    conn.close()
+    if encs:
+        try:
+            encs = np.vstack(encs)
+        except ValueError:
+            # inconsistent shapes - reset cache
+            print("Warning: Encodings inconsistent, resetting cache")
+            return [], [], np.empty((0, 128), dtype=np.float64)
+    else:
+        encs = np.empty((0, 128), dtype=np.float64)
+    return ids, names, encs
+
+KNOWN_IDS, KNOWN_NAMES, KNOWN_ENCS = load_all_encodings()
+
+def refresh_cache():
+    global KNOWN_IDS, KNOWN_NAMES, KNOWN_ENCS
+    KNOWN_IDS, KNOWN_NAMES, KNOWN_ENCS = load_all_encodings()
+    print(f"Cache refreshed: {len(KNOWN_NAMES)} encodings loaded")
+
+# ------------------ Utility functions ------------------
+def save_log(user_id, name, status, reason=None, image_path=None, method="face", device_id=None, ts=None):
+    conn = db()
+    c = conn.cursor()
+    if ts is None:
+        ts = datetime.datetime.now().isoformat(timespec="seconds")
+    c.execute("INSERT OR IGNORE INTO logs (user_id, name, method, status, reason, image_path, ts, device_id) VALUES (?,?,?,?,?,?,?,?)",
+              (user_id, name, method, status, reason, image_path, ts, device_id))
+    conn.commit()
+    conn.close()
+
+def log_access(name_or_uid, status, reason=None, image_path=None, user_id=None, method="face", device_id=None, ts=None):
+    save_log(user_id, str(name_or_uid), status, reason, image_path, method, device_id, ts)
+
+def allow_from_esp():
+    key = request.headers.get("X-API-Key", "")
+    return key == API_KEY
+
+def save_capture_image(raw_bytes):
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    h = hashlib.sha1(raw_bytes).hexdigest()[:8]
+    filename = f"{ts}_{h}.jpg"
+    path = os.path.join(CAPTURES_DIR, filename)
+    with open(path, "wb") as f:
+        f.write(raw_bytes)
+    return filename, path
+
+def compute_encodings_from_image(image_bgr):
+    try:
+        rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        boxes = face_recognition.face_locations(rgb, model="hog")
+        encs = face_recognition.face_encodings(rgb, boxes)
+        del rgb
+        return boxes, encs
+    except Exception as e:
+        print(f"Error in compute_encodings_from_image: {e}")
+        return [], []
+
+# ------------------ RFID last-scan cache (for enrollment-by-swipe) ---------------
+LAST_RFID = {"uid": None, "ts": 0}
+LAST_RFID_LOCK = threading.Lock()
+
+def set_last_rfid(uid):
+    with LAST_RFID_LOCK:
+        LAST_RFID["uid"] = uid
+        LAST_RFID["ts"] = time.time()
+
+def get_last_rfid():
+    with LAST_RFID_LOCK:
+        return LAST_RFID.copy()
+
+def clear_last_rfid():
+    with LAST_RFID_LOCK:
+        LAST_RFID["uid"] = None
+        LAST_RFID["ts"] = 0
+
+# ------------------ Camera endpoints (stream proxy & snapshot) ------------------
+@app.route("/camera/stream")
+def camera_stream():
+    # Proxy the ESP32-CAM MJPEG stream to the browser
+    try:
+        upstream = requests.get(ESP32CAM_URL, stream=True, timeout=(3, 10))
+    except Exception as e:
+        app.logger.error(f"Could not open upstream camera stream: {e}")
+        def errgen():
+            yield b"--frame\r\nContent-Type: text/plain\r\n\r\nCamera not reachable\r\n"
+        return Response(stream_with_context(errgen()), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=1024):
+                if chunk:
+                    yield chunk
+        except GeneratorExit:
+            app.logger.info("Client disconnected from camera stream")
+        except Exception as e:
+            app.logger.error(f"Error while streaming camera: {e}")
+            yield b"--frame\r\nContent-Type: text/plain\r\n\r\nStream error\r\n"
+
+    return Response(stream_with_context(generate()), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.route("/camera/snapshot", methods=["GET"])
+def camera_snapshot():
+    # Grab a single JPEG from the ESP32 MJPEG stream by scanning for JPEG SOI/EOI bytes
+    try:
+        r = requests.get(ESP32CAM_URL, stream=True, timeout=(3, 10))
+    except Exception as e:
+        app.logger.error(f"Snapshot upstream connect error: {e}")
+        return jsonify({"status": "error", "reason": "upstream_connect", "details": str(e)}), 502
+
+    buf = b""
+    start_found = False
+    deadline = time.time() + 8.0
+    try:
+        for chunk in r.iter_content(chunk_size=1024):
+            if not chunk:
+                continue
+            buf += chunk
+            if not start_found:
+                if b"\xff\xd8" in buf:
+                    start_found = True
+                    idx = buf.index(b"\xff\xd8")
+                    buf = buf[idx:]
+            if start_found:
+                if b"\xff\xd9" in buf:
+                    idx2 = buf.index(b"\xff\xd9") + 2
+                    jpeg = buf[:idx2]
+                    try:
+                        filename, path = save_capture_image(jpeg)
+                    except Exception:
+                        filename = None
+                    return Response(jpeg, mimetype="image/jpeg", headers={
+                        "Content-Disposition": f"inline; filename={filename or 'snapshot.jpg'}"
+                    })
+            if time.time() > deadline:
+                break
+    except Exception as e:
+        app.logger.error(f"Snapshot iteration error: {e}")
+
+    return jsonify({"status": "error", "reason": "no_jpeg_found"}), 504
+
+# ------------------ APIs for ESP32 nodes ------------------
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    if not allow_from_esp():
+        return jsonify({"status": "unauthorized"}), 401
+    return jsonify({"status": "ok", "known": len(KNOWN_NAMES)})
+
+@app.route("/api/rfid", methods=["POST"])
+def api_rfid():
+    # Called by ESP32-S RFID node when a card is scanned
+    if request.headers.get("X-API-Key") != API_KEY:
+        return jsonify({"status": "denied", "reason": "invalid_api_key"}), 403
+
+    data = request.get_json(silent=True) or {}
+    uid = (data.get("uid") or "").upper().strip()
+    device_id = data.get("device_id", None)
+    if not uid:
+        return jsonify({"status": "denied", "reason": "empty_uid"}), 400
+
+    set_last_rfid(uid)
+
+    conn = db()
+    c = conn.cursor()
+    # check existence and user binding
+    c.execute("SELECT rfid_cards.uid, rfid_cards.user_id, users.name FROM rfid_cards LEFT JOIN users ON users.id = rfid_cards.user_id WHERE rfid_cards.uid = ?", (uid,))
+    row = c.fetchone()
+    if row:
+        user_id = row["user_id"]
+        user_name = row["name"] or uid
+        if user_id:
+            # granted
+            save_log(user_id, user_name, "granted", "rfid", None, method="rfid", device_id=device_id)
+            conn.close()
+            return jsonify({"status": "granted", "user": user_name})
+        else:
+            # card exists but not assigned
+            save_log(None, uid, "denied", "card_not_assigned", None, method="rfid", device_id=device_id)
+            conn.close()
+            return jsonify({"status": "denied", "reason": "card_not_assigned"})
+    else:
+        save_log(None, uid, "denied", "card_not_found", None, method="rfid", device_id=device_id)
+        conn.close()
+        return jsonify({"status": "denied", "reason": "card_not_found"})
+
+@app.route("/api/rfid/last", methods=["GET"])
+@login_required
+def api_rfid_last():
+    info = get_last_rfid()
+    fresh = (time.time() - info["ts"] <= 20) and bool(info["uid"])
+    return jsonify({"uid": info["uid"], "fresh": fresh, "age": time.time() - info["ts"]})
+
+@app.route("/api/rfid/clear", methods=["POST"])
+@login_required
+def api_rfid_clear():
+    clear_last_rfid()
+    return jsonify({"ok": True})
+
+@app.route("/api/sync_uids", methods=["GET"])
+def api_sync_uids():
+    # Devices call this to get the list of allowed UIDs (for offline checks)
+    if request.headers.get("X-API-Key") != API_KEY:
+        return "Forbidden", 403
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT uid FROM rfid_cards")
+    uids = [r["uid"] for r in c.fetchall()]
+    conn.close()
+    return jsonify({"uids": uids, "count": len(uids)})
+
+@app.route("/api/offline_sync", methods=["POST"])
+def api_offline_sync():
+    """
+    Accept offline logs from devices (esp32s). Expect JSON:
+    { "device_id": "esp-01", "logs": [ { "uid": "AA:BB:CC", "method":"rfid", "status":"granted", "ts":"2025-08-25T12:00:00" , "reason": "cached" }, ... ] }
+    Server will insert into logs DB, ignoring duplicates based on unique constraint.
+    Returns number of inserted items.
+    """
+    if request.headers.get("X-API-Key") != API_KEY:
+        return "Forbidden", 403
+
+    payload = request.get_json(silent=True)
+    if not payload:
+        return jsonify({"error": "empty_payload"}), 400
+
+    device_id = payload.get("device_id")
+    entries = payload.get("logs", [])
+    if not isinstance(entries, list):
+        return jsonify({"error": "invalid_logs"}), 400
+
+    conn = db()
+    c = conn.cursor()
+    inserted = 0
+    for e in entries:
+        uid = (e.get("uid") or e.get("name") or "").strip()
+        method = e.get("method", "rfid")
+        status = e.get("status", "denied")
+        reason = e.get("reason", "")
+        ts = e.get("ts") or datetime.datetime.now().isoformat(timespec="seconds")
+        # try to find user_id if bound
+        user_id = None
+        if method.lower() == "rfid" and uid:
+            c.execute("SELECT user_id FROM rfid_cards WHERE uid = ?", (uid,))
+            r = c.fetchone()
+            if r:
+                user_id = r["user_id"]
+        # Insert with IGNORE on unique (name, method, ts)
+        try:
+            c.execute("INSERT OR IGNORE INTO logs (user_id, name, method, status, reason, image_path, ts, device_id) VALUES (?,?,?,?,?,?,?,?)",
+                      (user_id, uid, method, status, reason, None, ts, device_id))
+            if c.rowcount:
+                inserted += 1
+        except Exception as ex:
+            app.logger.error(f"Error inserting offline log {e}: {ex}")
+    conn.commit()
+    conn.close()
+    return jsonify({"inserted": inserted, "received": len(entries)})
+
+# ------------------ Face recognition endpoint ------------------
+@app.route("/api/recognize", methods=["POST"])
+def api_recognize():
+    try:
+        if not allow_from_esp():
+            save_log(None, "Unknown", "denied", "invalid_api_key", None)
+            return jsonify({"status": "denied", "reason": "invalid_api_key"}), 401
+
+        raw = request.get_data()
+        if not raw:
+            save_log(None, "Unknown", "denied", "empty_payload", None)
+            return jsonify({"status": "denied", "reason": "empty_payload"}), 400
+
+        image_file = None
+        if SAVE_CAPTURE:
+            try:
+                image_name, image_path = save_capture_image(raw)
+                image_file = image_name
+            except Exception as e:
+                app.logger.error(f"Error saving capture: {e}")
+                image_file = None
+
+        npimg = np.frombuffer(raw, np.uint8)
+        frame = cv2.imdecode(npimg, cv2.IMREAD_COLOR)
+        if frame is None:
+            save_log(None, "Unknown", "denied", "decode_failed", image_file)
+            return jsonify({"status": "denied", "reason": "decode_failed"})
+
+        boxes, encs = compute_encodings_from_image(frame)
+        if len(encs) == 0:
+            save_log(None, "Unknown", "denied", "no_face", image_file)
+            return jsonify({"status": "denied", "reason": "no_face"})
+
+        if KNOWN_ENCS.shape[0] == 0:
+            save_log(None, "Unknown", "denied", "db_empty", image_file)
+            return jsonify({"status": "denied", "reason": "db_empty"})
+
+        best_user = None
+        best_dist = 999.0
+        best_user_id = None
+
+        for enc in encs:
+            distances = face_recognition.face_distance(KNOWN_ENCS, enc)
+            idx = int(np.argmin(distances))
+            dist = float(distances[idx])
+            if dist < best_dist:
+                best_dist = dist
+                best_user = KNOWN_NAMES[idx]
+                best_user_id = KNOWN_IDS[idx]
+
+        if best_dist <= TOLERANCE:
+            save_log(best_user_id, best_user, "granted", f"dist={best_dist:.3f}", image_file, method="face")
+            return jsonify({"status": "granted", "user": best_user, "dist": best_dist})
+        else:
+            save_log(None, "Unknown", "denied", f"no_match_min={best_dist:.3f}", image_file, method="face")
+            return jsonify({"status": "denied", "reason": "no_match", "min_dist": best_dist})
+
+    except Exception as e:
+        app.logger.error(f"Critical error in recognition: {e}")
+        return jsonify({"status": "denied", "reason": "server_error"}), 500
+
+# ------------------ Admin UI and pages ------------------
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        user = request.form.get("username", "")
+        pw = request.form.get("password", "")
+        if user == ADMIN_USER and pw == ADMIN_PASS:
+            session["logged_in"] = True
+            return redirect(url_for("dashboard"))
+        return render_template("login.html", error="Invalid credentials")
+    return render_template("login.html")
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+@app.route("/")
+@login_required
+def dashboard():
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) AS n FROM users")
+    users_count = c.fetchone()["n"]
+    c.execute("SELECT COUNT(*) AS n FROM encodings")
+    enc_count = c.fetchone()["n"]
+    c.execute("SELECT COUNT(*) AS n FROM logs")
+    logs_count = c.fetchone()["n"]
+    c.execute("SELECT name, status, reason, image_path, ts, method FROM logs ORDER BY id DESC LIMIT 20")
+    recent = c.fetchall()
+    conn.close()
+    return render_template("dashboard.html",
+                           users_count=users_count,
+                           enc_count=enc_count,
+                           logs_count=logs_count,
+                           recent=recent)
+
+@app.route("/users")
+@login_required
+def users():
+    conn = db()
+    c = conn.cursor()
+    c.execute("""
+        SELECT users.id, users.name, users.created_at,
+               COUNT(DISTINCT encodings.id) as encoding_count,
+               (SELECT COUNT(*) FROM rfid_cards WHERE rfid_cards.user_id = users.id) as rfid_count
+        FROM users 
+        LEFT JOIN encodings ON users.id = encodings.user_id 
+        GROUP BY users.id 
+        ORDER BY users.name ASC
+    """)
+    users = c.fetchall()
+    c.execute("""
+        SELECT rfid_cards.id AS card_id, rfid_cards.uid, users.name as user_name
+        FROM rfid_cards
+        LEFT JOIN users ON rfid_cards.user_id = users.id
+        ORDER BY rfid_cards.uid
+    """)
+    rfid_cards = c.fetchall()
+    conn.close()
+    return render_template("users.html", users=users, rfids=rfid_cards)
+
+@app.route("/users/add", methods=["POST"])
+@login_required
+def users_add():
+    name = request.form.get("name", "").strip()
+    files = request.files.getlist("files[]") or []
+    enroll_face = request.form.get("enroll_face") is not None or len(files) > 0
+    enroll_rfid = request.form.get("enroll_rfid") is not None
+    rfid_uid = request.form.get("rfid_uid", "").strip().upper()
+
+    if not name:
+        flash("Name is required", "error")
+        return redirect(url_for("users"))
+    if enroll_face and not files:
+        flash("Face images are required for face enrollment", "error")
+        return redirect(url_for("users"))
+    if enroll_rfid and not rfid_uid:
+        flash("RFID UID is required for RFID enrollment", "error")
+        return redirect(url_for("users"))
+
+    safe_name = secure_filename(name)
+    user_dir = os.path.join(KNOWN_DIR, safe_name)
+
+    conn = db()
+    c = conn.cursor()
+    try:
+        c.execute("INSERT INTO users (name) VALUES (?)", (safe_name,))
+        user_id = c.lastrowid
+    except sqlite3.IntegrityError:
+        c.execute("SELECT id FROM users WHERE name=?", (safe_name,))
+        user_id = c.fetchone()["id"]
+
+    encoding_count = 0
+    rfid_added = False
+
+    if enroll_face:
+        os.makedirs(user_dir, exist_ok=True)
+        for file in files:
+            if file and file.filename:
+                filename = secure_filename(file.filename)
+                img_path = os.path.join(user_dir, filename)
+                try:
+                    file.save(img_path)
+                    image_bgr = cv2.imread(img_path)
+                    if image_bgr is None:
+                        os.remove(img_path)
+                        continue
+                    boxes, encs = compute_encodings_from_image(image_bgr)
+                    if len(encs) == 0:
+                        os.remove(img_path)
+                        continue
+                    for enc in encs:
+                        enc_bytes = enc.astype(np.float64).tobytes()
+                        c.execute("INSERT INTO encodings (user_id, encoding, image_path) VALUES (?,?,?)",
+                                  (user_id, enc_bytes, filename))
+                        encoding_count += 1
+                except Exception as e:
+                    app.logger.error(f"Error processing file {filename}: {e}")
+                    if os.path.exists(img_path):
+                        os.remove(img_path)
+
+    if enroll_rfid and rfid_uid:
+        try:
+            c.execute("DELETE FROM rfid_cards WHERE uid = ?", (rfid_uid,))
+            c.execute("INSERT INTO rfid_cards (uid, user_id) VALUES (?, ?)", (rfid_uid, user_id))
+            rfid_added = True
+            if get_last_rfid().get("uid") == rfid_uid:
+                clear_last_rfid()
+        except sqlite3.IntegrityError:
+            flash(f"RFID card {rfid_uid} could not be assigned", "error")
+
+    conn.commit()
+    conn.close()
+
+    try:
+        refresh_cache()
+    except Exception as e:
+        app.logger.error(f"Error refreshing cache: {e}")
+        flash("User added but cache refresh failed", "warning")
+
+    parts = []
+    if encoding_count > 0: parts.append(f"{encoding_count} face encodings")
+    if rfid_added: parts.append(f"RFID {rfid_uid}")
+    if parts:
+        flash(f"User '{name}' created: " + ", ".join(parts), "success")
+    else:
+        flash("User created but no enrollment data added", "warning")
+
+    return redirect(url_for("users"))
+
+@app.route("/users/delete/<int:user_id>", methods=["POST"])
+@login_required
+def users_delete(user_id):
+    conn = db()
+    c = conn.cursor()
+    c.execute("DELETE FROM users WHERE id=?", (user_id,))
+    conn.commit()
+    conn.close()
+    try:
+        refresh_cache()
+    except:
+        pass
+    flash("User deleted", "success")
+    return redirect(url_for("users"))
+
+@app.route("/rfid/delete/<int:rfid_id>", methods=["POST"])
+@login_required
+def rfid_delete(rfid_id):
+    conn = db()
+    c = conn.cursor()
+    c.execute("DELETE FROM rfid_cards WHERE id = ?", (rfid_id,))
+    conn.commit()
+    conn.close()
+    flash("RFID card deleted", "success")
+    return redirect(url_for("users"))
+
+@app.route("/captures")
+@login_required
+def captures():
+    files = os.listdir(CAPTURES_DIR)
+    files.sort(reverse=True)
+    return render_template("captures.html", files=files)
+
+# ------------------ Logs route with filtering ------------------
+@app.route("/logs")
+@login_required
+def logs():
+    q_name = request.args.get("name", "").strip()
+    q_status = request.args.get("status", "").strip().lower()
+    q_method = request.args.get("method", "").strip().lower()
+    date_from = request.args.get("date_from", "").strip()
+    date_to = request.args.get("date_to", "").strip()
+    limit = int(request.args.get("limit", 200))
+
+    where = []
+    params = []
+
+    if q_name:
+        where.append("name LIKE ?")
+        params.append(f"%{q_name}%")
+    if q_status in ("granted", "denied"):
+        where.append("status = ?")
+        params.append(q_status)
+    if q_method in ("rfid", "face", "manual"):
+        where.append("method = ?")
+        params.append(q_method)
+    if date_from:
+        where.append("ts >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("ts <= ?")
+        params.append(date_to)
+
+    where_clause = ("WHERE " + " AND ".join(where)) if where else ""
+    sql = f"SELECT name, method, status, reason, image_path, ts FROM logs {where_clause} ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+
+    conn = db()
+    c = conn.cursor()
+    c.execute(sql, tuple(params))
+    rows = c.fetchall()
+    conn.close()
+    return render_template("logs.html", logs=rows)
+
+@app.route("/api/logsync", methods=["POST"])
+def api_logsync():
+    # Legacy endpoint for devices that post a small set of logs
+    if request.headers.get("X-API-Key") != API_KEY:
+        return "Forbidden", 403
+    logs = request.json.get("logs", [])
+    con = db(); cur = con.cursor()
+    inserted = 0
+    for entry in logs:
+        name = entry.get("uid") or entry.get("name")
+        status = entry.get("status")
+        ts = entry.get("ts") or datetime.datetime.now().isoformat(timespec="seconds")
+        method = entry.get("method", "rfid")
+        reason = entry.get("reason", "")
+        try:
+            cur.execute("INSERT OR IGNORE INTO logs (user_id, name, method, status, reason, image_path, ts) VALUES (?,?,?,?,?,?,?)",
+                        (None, name, method, status, reason, None, ts))
+            if cur.rowcount:
+                inserted += 1
+        except Exception as e:
+            app.logger.error(f"Error syncing log: {e}")
+    con.commit(); con.close()
+    return jsonify({"synced": inserted})
+
+@app.route("/api/sync_uids", methods=["GET"])
+def api_sync_uids_readonly():
+    # Read-only alias for /api/sync_uids; kept for backward compatibility
+    return api_sync_uids()
+
+# ------------------ Background worker ------------------
+def periodic_cache_refresh():
+    while True:
+        time.sleep(300)  # 5 minutes
+        try:
+            refresh_cache()
+            app.logger.info("Periodic cache refresh completed")
+        except Exception as e:
+            app.logger.error(f"Periodic cache refresh failed: {e}")
+
+# ------------------ Startup ------------------
+if __name__ == "__main__":
+    print("🚀 Starting Access Control Server...")
+    refresh_thread = threading.Thread(target=periodic_cache_refresh, daemon=True)
+    refresh_thread.start()
+    app.run(host="0.0.0.0", port=5000, debug=True)

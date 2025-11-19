@@ -1,0 +1,9 @@
+app.py
+app2.py
+app3.py
+app4.py
+/data/
+/logs/
+/cache/
+/Arduino/
+/venv/
